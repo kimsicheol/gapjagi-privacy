@@ -38,6 +38,8 @@ NEWS_RETRY_AFTER = 180
 # 날씨는 지역마다 받는데 서버가 안 받으면 지역당 1분 넘게 걸린다 — 이 시간을 넘기면 남은 지역은
 # 다시 받지 않고 이전 브리핑 값으로 채워, 작업 시간 제한(briefing.yml timeout-minutes)에 안 걸리게 한다.
 WEATHER_BUDGET = 300
+# 초단기예보는 덤이다 — 이 시간(초)이 지나면 남은 지역은 단기예보만 쓴다
+ULTRA_BUDGET = 90
 # 빠진 지역·뉴스를 채울 직전 브리핑. 같은 날 것만 쓴다
 REPO = os.environ.get("GITHUB_REPOSITORY", "kimsicheol/gapjagi-privacy")
 PREV_URL = f"https://raw.githubusercontent.com/{REPO}/briefing-data/briefing.json"
@@ -307,7 +309,55 @@ def build_weather(key: str, now: dt.datetime):
                 break
             weather_region(key, now, region, out)
     log("weather regions", len(out))
+    apply_ultra(key, now, out)
     return out
+
+
+def ultra_base(now: dt.datetime):
+    """초단기예보는 매시 30분 발표, 45분부터 조회된다"""
+    t = now - dt.timedelta(minutes=45)
+    return t.strftime("%Y%m%d"), f"{t.hour:02d}30"
+
+
+def fetch_ultra(key: str, base_date: str, base_t: str, nx: int, ny: int):
+    q = urllib.parse.urlencode({
+        "pageNo": 1, "numOfRows": 100, "dataType": "JSON",
+        "base_date": base_date, "base_time": base_t, "nx": nx, "ny": ny,
+    })
+    url = (
+        "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getUltraSrtFcst?serviceKey="
+        + key + "&" + q
+    )
+    return json.loads(fetch(url, timeout=8))["response"]["body"]["items"]["item"]
+
+
+def apply_ultra(key: str, now: dt.datetime, out):
+    """앞으로 6시간의 강수형태(pty)를 초단기예보로 덮는다. 3시간마다 나오는 단기예보보다 갑작스러운 비를 잘 잡는다.
+    강수확률(pop)은 초단기예보에 없어 그대로 둔다. 실패한 지역은 단기예보 값이 남는다."""
+    start = time.monotonic()
+    base_date, base_t = ultra_base(now)
+    today = now.strftime("%Y%m%d")
+    done = 0
+    for code, _, lat, lon, _ in REGIONS:
+        if code not in out:
+            continue
+        if time.monotonic() - start > ULTRA_BUDGET:
+            log("ultra budget over — 남은 지역은 단기예보만")
+            break
+        nx, ny = latlon_to_grid(lat, lon)
+        try:
+            found = {
+                int(it["fcstTime"][:2]): int(it["fcstValue"])
+                for it in fetch_ultra(key, base_date, base_t, nx, ny)
+                if it["category"] == "PTY" and it["fcstDate"] == today
+            }
+        except Exception as e:
+            log("ultra fail", code, e)
+            continue
+        for h, v in found.items():
+            out[code]["pty"][h] = v
+        done += bool(found)
+    log("ultra regions", done, "base", base_date, base_t)
 
 
 def weather_region(key: str, now: dt.datetime, region, out) -> bool:
@@ -440,7 +490,7 @@ def main():
         "sources": {
             "news": "Google 뉴스",
             "trends": "Google 트렌드",
-            "weather": "기상청 단기예보",
+            "weather": "기상청 단기예보·초단기예보",
             "air": "에어코리아(한국환경공단)",
         },
     }
